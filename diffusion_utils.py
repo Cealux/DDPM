@@ -24,16 +24,13 @@ class DiffusionEngine(nn.Module):
                              self.beta * (1. - alpha_cumprod_prev) / (1. - self.alpha_cumprod))
 
     def _extract(self, a, t, x_shape):
-        """
-        工具函数：从向量 a 中提取 t 时刻的值，并 reshape 成 (Batch, 1, 1, 1)
-        以便和图片 x 进行广播运算
-        """
+      
         batch_size = t.shape[0]
         out = a.gather(-1, t)
         return out.reshape(batch_size, 1, 1, 1)
 
     def q_sample(self, x, t):
-        """ 前向加噪: x_0 -> x_t """
+ 
         noise = torch.randn_like(x)
         
         sqrt_alpha_cumprod_t = self._extract(self.sqrt_alpha_cumprod, t, x.shape)
@@ -44,7 +41,7 @@ class DiffusionEngine(nn.Module):
 
     @torch.no_grad()
     def p_sample(self, x, t, t_index, model):
-        """ 单步去噪: x_t -> x_{t-1} """
+
         beta_t = self._extract(self.beta, t, x.shape)
         sqrt_one_minus_alpha_cumprod_t = self._extract(self.sqrt_one_minus_alpha_cumprod, t, x.shape)
         sqrt_recip_alpha_t = self._extract(self.sqrt_recip_alpha, t, x.shape)
@@ -61,7 +58,7 @@ class DiffusionEngine(nn.Module):
             return model_mean + torch.sqrt(posterior_variance_t) * noise
 
     @torch.no_grad()
-    def sample(self, model, img_size, batch=1, start_img=None, start_t=None):
+    def sample(self, model, img_size, batch, start_img=None, start_t=None):
         model.eval()
         
         if start_img is None:
@@ -88,8 +85,8 @@ class DiffusionEngine(nn.Module):
 
 if __name__ == "__main__":
     img = torch.zeros(1, 3, 64, 64).cuda()
-    img[:, :, 16:48, 28:36] = 1.0 # 竖线
-    img[:, :, 28:36, 16:48] = 1.0 # 横线
+    img[:, :, 16:48, 28:36] = 1.0
+    img[:, :, 28:36, 16:48] = 1.0
     
     engine = DiffusionEngine(0.0001, 0.02, 1000).cuda()
     

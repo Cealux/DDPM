@@ -1,11 +1,12 @@
-# DDPM - Denoising Diffusion Probabilistic Models
+# SimpleDDPM - Denoising Diffusion Probabilistic Models
 
-基于PyTorch实现的DDPM扩散模型，用于学习扩散模型原理和MVTec异常检测数据集上的应用。
+基于PyTorch实现的简易版DDPM扩散模型，用于学习扩散模型原理和MVTec异常检测数据集上的应用。
 
 ## 项目结构
 
 ```
 DDPM/
+├── auroc_results.png      # AUROC图
 ├── diffusion_test.py      # 主训练脚本
 ├── diffusion_utils.py     # 扩散引擎实现（前向加噪、反向去噪）
 ├── unet_utils.py          # UNet模型和数据集工具
