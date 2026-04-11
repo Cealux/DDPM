@@ -11,16 +11,16 @@ from torchvision import transforms
 from PIL import Image
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-MODEL_PATH = "ddpm_unet_390.pth"
+MODEL_PATH = "ddpm_unet_490.pth"
 
-TEST_DIR = "grid/test"
+TEST_DIR = "cable/test"
 
 IMG_SIZE = 512
-BASE_CHANNEL = 64
+BASE_CHANNEL = 48
 OMEGA_MIN = 0.1
 OMEGA_MAX = 10000.0
 D = 128
-NUM_LAYERS = 5
+NUM_LAYERS = 3
 
 BETA_START = 0.0001
 BETA_END = 0.02
@@ -73,7 +73,7 @@ def evaluate_single_image(model, engine, img_path, noise_level=NOISE_LEVEL):
 
     img = load_image(img_path).to(DEVICE)
 
-    t = torch.full((1,), noise_level // 4, device=DEVICE).long()
+    t = torch.full((1,), noise_level, device=DEVICE).long()
     noisy_img, _ = engine.q_sample(img, t)
 
     recon_img = engine.sample(model, IMG_SIZE, batch=1, start_img=noisy_img, start_t=noise_level)
@@ -113,8 +113,9 @@ def main():
     
     # Load model
     print("\n[1/4] Loading model...")
-    model = CustomizableUnet(BASE_CHANNEL, OMEGA_MIN, OMEGA_MAX, D, NUM_LAYERS).to(DEVICE)
-    model.load_state_dict(torch.load(MODEL_PATH, map_location=DEVICE))
+    model = CustomizableUnet(BASE_CHANNEL, OMEGA_MIN, OMEGA_MAX, D, NUM_LAYERS, dropout=0.0, attn_layers=[]).to(DEVICE)
+    ckpt = torch.load(MODEL_PATH, map_location=DEVICE)
+    model.load_state_dict(ckpt['ema_model_state_dict'])
     model.eval()
     print("Model loaded successfully!")
     

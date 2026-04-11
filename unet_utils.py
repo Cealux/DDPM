@@ -1,5 +1,7 @@
+import math
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from pathlib import Path
 from torch.utils.data import Dataset, DataLoader
 from torchvision import transforms
@@ -11,7 +13,7 @@ class MVTecDataset(Dataset):
     def __init__(self, path):
         self.path = Path(__file__).parent / path
         self.files = sorted([p for p in self.path.iterdir() if p.suffix in ['.jpg', '.png']])
-        self.transform = transforms.Compose([transforms.Resize((512, 512)), transforms.ToTensor(),transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))])
+        self.transform = transforms.Compose([transforms.Resize((256, 256)), transforms.ToTensor(),transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))])
 
     def __len__(self):
         return len(self.files)
@@ -36,13 +38,73 @@ class SimpleModel(nn.Module):
         x = self.l_layer(x)
         return x
 
+class ResBlock(nn.Module):
+    def __init__(self, in_c, out_c, time_dim, dropout=0.0):
+        super().__init__()
+
+        self.conv1 = nn.Conv2d(in_c, out_c, kernel_size=3, padding=1)
+        self.time_inj = Time_Inj(time_dim, out_c)
+        self.act = nn.SiLU()
+        self.dropout = nn.Dropout(p=dropout)
+        self.conv2 = nn.Conv2d(out_c, out_c, kernel_size=3, padding=1)
+
+        if in_c == out_c:
+            self.skip = nn.Identity()
+        
+        else:
+            self.skip = nn.Conv2d(in_c, out_c, kernel_size=1)
+
+    def forward(self, x, t):
+        y1 = self.conv1(x)
+        y1 = self.time_inj(y1, t)
+        y1 = self.act(y1)
+        y1 = self.dropout(y1)
+        y1 = self.conv2(y1)
+        return y1 + self.skip(x)
+
+class SelfAttention(nn.Module):
+    """Multi-head self-attention for spatial feature maps.
+    Input:  (B, C, H, W)
+    Output: (B, C, H, W)  — residual connection inside.
+    """
+    def __init__(self, channels, num_heads=4):
+        super().__init__()
+        assert channels % num_heads == 0, f"channels {channels} not divisible by num_heads {num_heads}"
+        self.num_heads = num_heads
+        self.norm = nn.GroupNorm(8, channels)
+        self.qkv = nn.Conv1d(channels, channels * 3, 1)
+        self.proj_out = nn.Conv1d(channels, channels, 1)
+        # zero-init so attention starts as identity
+        nn.init.zeros_(self.proj_out.weight)
+        nn.init.zeros_(self.proj_out.bias)
+
+    def forward(self, x):
+        b, c, h, w = x.shape
+        # flatten spatial dims
+        x_flat = self.norm(x).reshape(b, c, h * w)   # (B, C, N)
+        qkv = self.qkv(x_flat)                        # (B, 3C, N)
+        q, k, v = qkv.chunk(3, dim=1)                 # each (B, C, N)
+        # reshape for multi-head
+        head_dim = c // self.num_heads
+        scale = 1.0 / math.sqrt(head_dim)
+        q = q.reshape(b * self.num_heads, head_dim, h * w)
+        k = k.reshape(b * self.num_heads, head_dim, h * w)
+        v = v.reshape(b * self.num_heads, head_dim, h * w)
+        # attention
+        attn = torch.bmm(q.transpose(1, 2), k) * scale   # (B*heads, N, N)
+        attn = F.softmax(attn, dim=-1)
+        out = torch.bmm(v, attn.transpose(1, 2))          # (B*heads, head_dim, N)
+        out = out.reshape(b, c, h * w)
+        out = self.proj_out(out).reshape(b, c, h, w)
+        return x + out
+
 class UnetModel(nn.Module):
     def __init__(self, base_channel, omega_min, omega_max, D):
         super().__init__()
-        self.relu = nn.ReLU()
+        self.act = nn.SiLU()
         self.time_process = nn.Sequential(Time_Embedding(omega_min, omega_max, D),
                                           nn.Linear(D, D),
-                                          nn.ReLU(),
+                                          nn.SiLU(),
                                           nn.Linear(D, D))
 
         #Encoder Part
@@ -86,43 +148,43 @@ class UnetModel(nn.Module):
         # L1
         l1_conv = self.conv_l1(x)
         l1_time = self.t_l1(l1_conv, t)
-        l1_relu = self.relu(l1_time)
-        l1_down = self.ds_l1(l1_relu)
+        l1_act = self.act(l1_time)
+        l1_down = self.ds_l1(l1_act)
 
         # L2
         l2_conv = self.conv_l2(l1_down)
         l2_time = self.t_l2(l2_conv, t)
-        l2_relu = self.relu(l2_time)
-        l2_down = self.ds_l2(l2_relu)
+        l2_act = self.act(l2_time)
+        l2_down = self.ds_l2(l2_act)
 
         # L3
         l3_conv = self.conv_l3(l2_down)
         l3_time = self.t_l3(l3_conv, t)
-        l3_relu = self.relu(l3_time)
-        l3_down = self.ds_l3(l3_relu)
+        l3_act = self.act(l3_time)
+        l3_down = self.ds_l3(l3_act)
 
         # Mid
         m_conv = self.conv_m(l3_down)
         m_time = self.t_m(m_conv, t)
-        m_relu = self.relu(m_time)
+        m_act = self.act(m_time)
 
         # R3
-        r3_us = self.us_r3(m_relu)
-        r3_cat = torch.cat([l3_relu, r3_us], 1)
+        r3_us = self.us_r3(m_act)
+        r3_cat = torch.cat([l3_act, r3_us], 1)
         r3_conv = self.conv_r3(r3_cat)
         r3_time = self.t_r3(r3_conv, t)
-        r3_relu = self.relu(r3_time)
+        r3_act = self.act(r3_time)
 
         # R2
-        r2_us = self.us_r2(r3_relu)
-        r2_cat = torch.cat([l2_relu, r2_us], 1)
+        r2_us = self.us_r2(r3_act)
+        r2_cat = torch.cat([l2_act, r2_us], 1)
         r2_conv = self.conv_r2(r2_cat)
         r2_time = self.t_r2(r2_conv, t)
-        r2_relu = self.relu(r2_time)
+        r2_act = self.act(r2_time)
 
         # R1
-        r1_us = self.us_r1(r2_relu)
-        r1_cat = torch.cat([l1_relu, r1_us], 1)
+        r1_us = self.us_r1(r2_act)
+        r1_cat = torch.cat([l1_act, r1_us], 1)
         r1_conv = self.conv_r1(r1_cat)
         
         return r1_conv
@@ -157,80 +219,95 @@ class Time_Inj(nn.Module):
         return x * (1 + scale) + shift     
 
 class CustomizableUnet(nn.Module):
-    def __init__(self, base_channel, omega_min, omega_max, D, num_layers):
+    def __init__(self, base_channel, omega_min, omega_max, D, num_layers,
+                 dropout=0.0, attn_layers=None, num_heads=4):
+        """
+        Args:
+            attn_layers: list of layer indices (0-based) where self-attention is applied.
+                         e.g. [2] = attention on the deepest encoder/decoder layer.
+                         Default: attention on the last (deepest) layer only.
+        """
         super().__init__()
-        self.relu = nn.ReLU()
+        self.act = nn.SiLU()
         self.time_process = nn.Sequential(Time_Embedding(omega_min, omega_max, D),
                                           nn.Linear(D, D),
-                                          nn.ReLU(),
+                                          nn.SiLU(),
                                           nn.Linear(D, D))
         
         self.num_layers = num_layers
         self.channels = [base_channel * (2**i) for i in range(num_layers)]
+        if attn_layers is None:
+            attn_layers = [num_layers - 1]   # default: deepest layer only
+        self.attn_layers = set(attn_layers)
         
-        # Encoder
-        self.encoder_convs = nn.ModuleList()
-        self.encoder_times = nn.ModuleList()
+        # === Encoder ===
+        self.encoder_blocks = nn.ModuleList()
+        self.encoder_attns = nn.ModuleList()    # attention (or Identity)
         self.encoder_downs = nn.ModuleList()
         
         in_c = 3
-        for out_c in self.channels:
-            self.encoder_convs.append(nn.Conv2d(in_c, out_c, 3, 1, 1))
-            self.encoder_times.append(Time_Inj(D, out_c))
-            self.encoder_downs.append(nn.Conv2d(out_c, out_c, 2, 2, 0))
+        for idx, out_c in enumerate(self.channels):
+            self.encoder_blocks.append(ResBlock(in_c, out_c, D, dropout))
+            if idx in self.attn_layers:
+                self.encoder_attns.append(SelfAttention(out_c, num_heads))
+            else:
+                self.encoder_attns.append(nn.Identity())
+            self.encoder_downs.append(nn.Conv2d(out_c, out_c, kernel_size=4, stride=2, padding=1))
             in_c = out_c
             
-        # Mid
+        # === Mid (always has attention) ===
         mid_c = self.channels[-1]
-        self.mid_conv = nn.Conv2d(mid_c, mid_c, 3, 1, 1)
-        self.mid_time = Time_Inj(D, mid_c)
+        self.mid_block1 = ResBlock(mid_c, mid_c, D, dropout)
+        self.mid_attn = SelfAttention(mid_c, num_heads)
+        self.mid_block2 = ResBlock(mid_c, mid_c, D, dropout)
         
-        # Decoder
+        # === Decoder ===
         self.decoder_ups = nn.ModuleList()
-        self.decoder_convs = nn.ModuleList()
-        self.decoder_times = nn.ModuleList()
+        self.decoder_blocks = nn.ModuleList()
+        self.decoder_attns = nn.ModuleList()
         
         for i in range(num_layers - 1, -1, -1):
             curr_c = self.channels[i]
-            self.decoder_ups.append(nn.ConvTranspose2d(curr_c, curr_c, 2, 2, 0))
-            
-            if i > 0:
-                next_c = self.channels[i-1]
-                self.decoder_convs.append(nn.Conv2d(2 * curr_c, next_c, 3, 1, 1))
-                self.decoder_times.append(Time_Inj(D, next_c))
+            self.decoder_ups.append(nn.ConvTranspose2d(curr_c, curr_c, kernel_size=2, stride=2, padding=0))
+            next_c = self.channels[i-1] if i > 0 else base_channel
+            self.decoder_blocks.append(ResBlock(2 * curr_c, next_c, D, dropout))
+            if i in self.attn_layers:
+                self.decoder_attns.append(SelfAttention(next_c, num_heads))
             else:
-                self.decoder_convs.append(nn.Conv2d(2 * curr_c, 3, 3, 1, 1))
-                
+                self.decoder_attns.append(nn.Identity())
+
+        self.final_conv = nn.Sequential(
+            nn.GroupNorm(8, base_channel),
+            nn.SiLU(),
+            nn.Conv2d(base_channel, 3, kernel_size=3, padding=1)
+        )
+
     def forward(self, x, t):
-        t = self.time_process(t)
+        t_emb = self.time_process(t)
         
         skip_connections = []
         
-        # Encoder
-        for conv, time_inj, down in zip(self.encoder_convs, self.encoder_times, self.encoder_downs):
-            x = conv(x)
-            x = time_inj(x, t)
-            x = self.relu(x)
+        # === Encoder ===
+        for block, attn, down in zip(self.encoder_blocks, self.encoder_attns, self.encoder_downs):
+            x = block(x, t_emb)
+            x = attn(x)
             skip_connections.append(x)
             x = down(x)
             
-        # Mid
-        x = self.mid_conv(x)
-        x = self.mid_time(x, t)
-        x = self.relu(x)
+        # === Mid ===
+        x = self.mid_block1(x, t_emb)
+        x = self.mid_attn(x)
+        x = self.mid_block2(x, t_emb)
         
-        # Decoder
+        # === Decoder ===
         for i in range(self.num_layers):
             x = self.decoder_ups[i](x)
             skip = skip_connections.pop()
-            x = torch.cat([skip, x], 1)
-            x = self.decoder_convs[i](x)
+            x = torch.cat([skip, x], dim=1)
+            x = self.decoder_blocks[i](x, t_emb)
+            x = self.decoder_attns[i](x)
             
-            if i < self.num_layers - 1:
-                x = self.decoder_times[i](x, t)
-                x = self.relu(x)
-                
-        return x
+        return self.final_conv(x)
 
 if __name__ == "__main__":
     MyData = MVTecDataset('dummy_data')

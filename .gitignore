@@ -32,8 +32,8 @@ env/
 
 # Data folders (large files)
 dummy_data/
-cable/
 grid/
+cable.zip
 
 # Day6 task folder (if separate)
 day6task/
